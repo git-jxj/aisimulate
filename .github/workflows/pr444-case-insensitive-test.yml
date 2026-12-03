@@ -6,12 +6,12 @@ permissions:
   contents: read
 jobs:
   case-insensitive-cleanup:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 9
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
           sparse-checkout: python/aisim/src/aisim/output.py
           sparse-checkout-cone-mode: false
