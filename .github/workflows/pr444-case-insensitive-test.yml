@@ -1,0 +1,118 @@
+name: Validate AiSim 444 case-insensitive cleanup
+on:
+  push:
+    branches: [test/pr444-casefold-20261203]
+permissions:
+  contents: read
+jobs:
+  case-insensitive-cleanup:
+    runs-on: macos-15
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+          sparse-checkout: python/aisim/src/aisim/output.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Compare original and candidate on native macOS lookup
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          python --version
+          tmp=$(mktemp -d "$RUNNER_TEMP/pr444.XXXXXX")
+          volume="$tmp/volume"
+          mkdir "$volume"
+          touch "$volume/case-probe"
+          if ! test -f "$volume/CASE-PROBE"; then
+            rmdir "$volume" 2>/dev/null || { rm "$volume/case-probe"; rmdir "$volume"; }
+            mkdir "$volume"
+            hdiutil create -quiet -type SPARSE -size 100m -fs APFS -volname AISimCase "$tmp/fixture.sparseimage"
+            hdiutil attach -quiet -nobrowse -mountpoint "$volume" "$tmp/fixture.sparseimage"
+            trap 'hdiutil detach -quiet "$volume"' EXIT
+          fi
+          git show ed3697ef8006071e232b3e5619fda52f25ab8078:python/aisim/src/aisim/output.py > "$tmp/original.py"
+          git show f22bb8261cc1475ca7047e889a9002e7627d15fa:python/aisim/src/aisim/output.py > "$tmp/candidate.py"
+          python - "$tmp" "$volume" <<'PY'
+          import importlib.util
+          import sys
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from types import ModuleType
+
+          tmp, volume = map(Path, sys.argv[1:])
+          sys.modules["yaml"] = ModuleType("yaml")
+
+
+          def load(name):
+              # Only import-time formatting dependencies are stubbed. Cleanup,
+              # pathlib, stat, directory enumeration and locking are native.
+              package = ModuleType(name)
+              package.__path__ = []
+              sys.modules[name] = package
+              for module_name, symbol in (
+                  ("detail", "format_prediction_details"),
+                  ("power", "format_power_summary"),
+              ):
+                  dependency = ModuleType(f"{name}.{module_name}")
+                  setattr(dependency, symbol, None)
+                  sys.modules[dependency.__name__] = dependency
+              spec = importlib.util.spec_from_file_location(f"{name}.output", tmp / f"{name}.py")
+              module = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(module)
+              return module
+
+
+          def test_collision(module, mode, expect_protection):
+              with TemporaryDirectory(dir=volume) as private:
+                  output = Path(private) / "output"
+                  output.mkdir()
+                  stored = output / "Requests.jsonl"
+                  stored.write_text("trace bytes", encoding="utf-8")
+                  (output / "prediction.json").write_text("previous prediction", encoding="utf-8")
+                  if mode == "hardlink":
+                      (output / "other-trace.jsonl").hardlink_to(stored)
+                  actual = output if mode == "directory" else stored
+                  alias = actual.with_name(actual.name.upper())
+                  assert alias != actual and alias.samefile(actual)
+                  if mode != "directory":
+                      assert alias.read_bytes() == stored.read_bytes()
+                  before = {p.name: p.read_bytes() for p in output.iterdir()}
+                  try:
+                      module.prepare_output_directory(output, overwrite=True, input_paths=[alias])
+                  except ValueError as error:
+                      assert expect_protection and "would remove input file" in str(error), str(error)
+                      assert {p.name: p.read_bytes() for p in output.iterdir()} == before
+                  else:
+                      assert not expect_protection and not stored.exists(), (expect_protection, mode)
+                  print(module.__name__, mode, "protected" if expect_protection else "reproduced data loss")
+
+
+          def test_distinct_hardlinks(module):
+              with TemporaryDirectory(dir=volume) as private:
+                  output = Path(private)
+                  obsolete = output / "requests.jsonl"
+                  obsolete.write_text("configured trace", encoding="utf-8")
+                  trace = output / "trace.jsonl"
+                  trace.hardlink_to(obsolete)
+                  alias = trace.with_name("TRACE.JSONL")
+                  assert alias != trace and alias.samefile(trace)
+                  assert alias.samefile(obsolete)
+                  module.prepare_output_directory(output, overwrite=True, input_paths=[alias])
+                  assert not obsolete.exists()
+                  assert alias.read_text(encoding="utf-8") == "configured trace"
+                  print(module.__name__, "distinct hardlinks", "retained the configured entry")
+
+
+          original = load("original")
+          candidate = load("candidate")
+          for mode in ("file", "hardlink", "directory"):
+              test_collision(original, mode, False)
+              test_collision(candidate, mode, True)
+          test_distinct_hardlinks(candidate)
+          PY
